@@ -1,0 +1,152 @@
+name: Royal Jewel Engine Test APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_build:
+        description: "Type BUILD to run one test APK build. It will not publish or modify a GitHub release."
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-test-apk:
+    if: ${{ inputs.confirm_build == 'BUILD' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Confirm standard x86-64 runner
+        run: |
+          set -euo pipefail
+          uname -a
+          test "$(uname -m)" = "x86_64"
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Node.js 22.23.4
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.4'
+
+      - name: Set up pnpm 10.4.1
+        uses: pnpm/action-setup@v4
+        with:
+          version: '10.4.1'
+          run_install: false
+
+      - name: Set up Android SDK command-line tools
+        uses: android-actions/setup-android@v3
+
+      - name: Install required Android SDK components
+        run: |
+          set -euo pipefail
+          set +e
+          yes | sdkmanager --licenses >/dev/null
+          license_status=("${PIPESTATUS[@]}")
+          set -e
+          if [[ "${license_status[1]}" -ne 0 ]]; then
+            echo "sdkmanager --licenses failed with exit ${license_status[1]}" >&2
+            exit "${license_status[1]}"
+          fi
+          sdkmanager --install \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "platform-tools"
+
+      - name: Download and verify the published source ZIP
+        env:
+          ZIP_URL: https://github.com/Nokuzola22/Noku-Gold-jewel-engine-test/releases/download/royal-jewel-engine-test-v1/NokuGold_RoyalJewel_Engine_Test_Portable_Build_202.1.zip
+          ZIP_SHA256: a09024eee39f20f6e1953fa41e85288363c417d630faed8e6a486b4fb3a27aca
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/jewel-input" "$RUNNER_TEMP/jewel-source" "$RUNNER_TEMP/jewel-results"
+          ZIP_PATH="$RUNNER_TEMP/jewel-input/royal-jewel-source.zip"
+          curl --fail --location --retry 3 --retry-all-errors "$ZIP_URL" --output "$ZIP_PATH"
+          printf '%s  %s\n' "$ZIP_SHA256" "$ZIP_PATH" | sha256sum --check -
+          unzip -q "$ZIP_PATH" -d "$RUNNER_TEMP/jewel-source"
+          ROOT="$RUNNER_TEMP/jewel-source/royal_jewel_engine_test_portable_2026-12-04"
+          test -f "$ROOT/package.json"
+          test -f "$ROOT/android/gradlew"
+          printf 'Source root verified: %s\n' "$ROOT"
+
+      - name: Install locked JavaScript dependencies
+        working-directory: ${{ runner.temp }}/jewel-source/royal_jewel_engine_test_portable_2026-12-04
+        run: |
+          set -o pipefail
+          pnpm install --frozen-lockfile 2>&1 | tee "$RUNNER_TEMP/jewel-results/dependency-install.log"
+
+      - name: Run automated tests
+        working-directory: ${{ runner.temp }}/jewel-source/royal_jewel_engine_test_portable_2026-12-04
+        run: |
+          set -o pipefail
+          pnpm test 2>&1 | tee "$RUNNER_TEMP/jewel-results/tests.log"
+
+      - name: Run TypeScript validation
+        working-directory: ${{ runner.temp }}/jewel-source/royal_jewel_engine_test_portable_2026-12-04
+        run: |
+          set -o pipefail
+          pnpm check 2>&1 | tee "$RUNNER_TEMP/jewel-results/typecheck.log"
+
+      - name: Build test-mode web application
+        working-directory: ${{ runner.temp }}/jewel-source/royal_jewel_engine_test_portable_2026-12-04
+        run: |
+          set -o pipefail
+          VITE_ROYAL_JEWEL_ENGINE_TEST_APK=1 pnpm build 2>&1 | tee "$RUNNER_TEMP/jewel-results/web-build.log"
+
+      - name: Sync Capacitor Android project
+        working-directory: ${{ runner.temp }}/jewel-source/royal_jewel_engine_test_portable_2026-12-04
+        run: |
+          set -o pipefail
+          pnpm exec cap sync android 2>&1 | tee "$RUNNER_TEMP/jewel-results/capacitor-sync.log"
+
+      - name: Assemble debug APK
+        working-directory: ${{ runner.temp }}/jewel-source/royal_jewel_engine_test_portable_2026-12-04
+        run: |
+          set -o pipefail
+          bash ./android/gradlew -p android assembleDebug 2>&1 | tee "$RUNNER_TEMP/jewel-results/android-build.log"
+
+      - name: Verify APK package, signature, alignment, size, and checksum
+        working-directory: ${{ runner.temp }}/jewel-source/royal_jewel_engine_test_portable_2026-12-04
+        run: |
+          set -euo pipefail
+          APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          BT="$ANDROID_HOME/build-tools/36.0.0"
+          OUT="$RUNNER_TEMP/jewel-results"
+          test -s "$APK"
+
+          "$BT/aapt" dump badging "$APK" > "$OUT/aapt-badging.txt"
+          grep -F "name='com.nokugold.slots.royaljewelenginetest'" "$OUT/aapt-badging.txt"
+          grep -F "versionCode='1' versionName='1.0-engine-test'" "$OUT/aapt-badging.txt"
+          grep -F "sdkVersion:'24'" "$OUT/aapt-badging.txt"
+          grep -F "targetSdkVersion:'36'" "$OUT/aapt-badging.txt"
+
+          "$BT/apksigner" verify --verbose --print-certs "$APK" 2>&1 | tee "$OUT/signature-verification.txt"
+          "$BT/zipalign" -c -v 4 "$APK" 2>&1 | tee "$OUT/zipalign-verification.txt"
+
+          cp "$APK" "$OUT/app-debug.apk"
+          stat -c '%n %s bytes' "$OUT/app-debug.apk" | tee "$OUT/apk-size.txt"
+          sha256sum "$OUT/app-debug.apk" | tee "$OUT/SHA256SUMS.txt"
+          {
+            echo 'Package: com.nokugold.slots.royaljewelenginetest'
+            echo 'Version: 1.0-engine-test (versionCode 1)'
+            echo 'Min SDK: 24; target/compile SDK: 36'
+            echo 'Build type: debug; test-only synthetic engine mode'
+            echo 'Source ZIP SHA-256: a09024eee39f20f6e1953fa41e85288363c417d630faed8e6a486b4fb3a27aca'
+            echo
+            cat "$OUT/aapt-badging.txt"
+          } > "$OUT/BUILD_REPORT.txt"
+
+      - name: Upload APK and verification evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: royal-jewel-engine-test-apk
+          path: ${{ runner.temp }}/jewel-results/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
