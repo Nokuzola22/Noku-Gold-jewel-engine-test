@@ -41,7 +41,7 @@ jobs:
           run_install: false
 
       - name: Set up Android SDK command-line tools
-        uses: android-actions/setup-android@v4
+         android-actions/setup-android@v4
         with:
           cmdline-tools-version: '15859902'
 
